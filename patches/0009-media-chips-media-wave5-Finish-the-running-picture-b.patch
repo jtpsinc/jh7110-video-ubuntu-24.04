@@ -1,0 +1,89 @@
+From 2572f0995139d35c23fc939b922a4d1dd6dba698 Mon Sep 17 00:00:00 2001
+From: jtpsinc <111798548+jtpsinc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:52:21 -0600
+Subject: [PATCH 09/11] media: chips-media: wave5: Finish the running picture
+ before a flush
+
+After a flush in the middle of a picture, the firmware loses the first picture of
+the new data (PIC_VCL_NOT_FOUND). After a seek that is a keyframe, so everything
+up to the next one was wrong. stop_streaming() did wait for the firmware, but not
+if job_abort() had stopped the instance already. 21 of 160 seeks showed wrong
+pictures before this change, 0 of 160 with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/chips-media/wave5/wave5-vpu-dec.c | 18 +++++++++++++++---
+ .../platform/chips-media/wave5/wave5-vpuapi.h  |  1 +
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+index c61c542fa..030839a23 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+@@ -457,6 +457,8 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 		&dec_info.wr_ptr);
+ 	wave5_handle_src_buffer(inst, dec_info.rd_ptr);
+ 	atomic_dec(&inst->cmds_in_flight);
++	if (dec_info.sequence_changed)
++		inst->size_changed = true;
+ 	mutex_unlock(&inst->result_lock);
+ 
+ 	dev_dbg(inst->dev->dev, "%s: dec_info dec_idx %i disp_idx %i", __func__,
+@@ -1593,6 +1595,7 @@ static int streamoff_output(struct vb2_queue *q)
+ 	ret = wave5_vpu_flush_instance(inst);
+ 	mutex_lock(&inst->result_lock);
+ 	atomic_set(&inst->cmds_in_flight, 0);
++	inst->size_changed = false;
+ 	mutex_unlock(&inst->result_lock);
+ 	if (ret)
+ 		return ret;
+@@ -1670,15 +1673,23 @@ static void wave5_vpu_dec_stop_streaming(struct vb2_queue *q)
+ 	pm_runtime_resume_and_get(inst->dev->dev);
+ 	inst->empty_queue = true;
+ 
++	/*
++	 * Let the firmware finish the pictures that it is decoding, also if
++	 * job_abort() has stopped the instance already. The first picture after
++	 * a flush that came too early is lost. A command that found a new picture
++	 * size doesn't finish until it gets new frame buffers, so don't wait for
++	 * that one.
++	 */
+ 	timeout = jiffies + msecs_to_jiffies(VPU_DEC_STOP_TIMEOUT);
+ 	while (true) {
+ 		struct queue_status_info q_status;
+ 
+ 		wave5_vpu_dec_give_command(inst, DEC_GET_QUEUE_STATUS, &q_status);
+-		if ((inst->state == VPU_INST_STATE_STOP ||
++		if (q_status.report_queue_count == 0 &&
++		    (q_status.instance_queue_count == 0 ||
+ 		     inst->state == VPU_INST_STATE_INIT_SEQ ||
+-		     q_status.instance_queue_count == 0) &&
+-			q_status.report_queue_count == 0)
++		     (inst->state == VPU_INST_STATE_STOP &&
++		      inst->size_changed)))
+ 			break;
+ 
+ 		if (time_after(jiffies, timeout))
+@@ -1907,6 +1918,7 @@ static void wave5_vpu_dec_device_run(void *priv)
+ 		/* A command that found a new size gives a second result later */
+ 		mutex_lock(&inst->result_lock);
+ 		atomic_set(&inst->cmds_in_flight, q_status.instance_queue_count);
++		inst->size_changed = false;
+ 		mutex_unlock(&inst->result_lock);
+ 
+ 		/*
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+index 14fc95508..3d942f2b7 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -840,6 +840,7 @@ struct vpu_instance {
+ 	bool wait_result; /* no more commands until the next result or source buffer */
+ 	struct mutex run_lock; /* held while device_run() works */
+ 	bool job_left_open; /* device_run() left the job to be finished by a result */
++	bool size_changed; /* a command waits for frame buffers of a new size */
+ 	struct mutex feed_lock; /* lock for feeding bitstream buffers */
+ 	bool queuing_fail; /* if there is the queuing failure */
+ 	bool empty_queue;
+-- 
+2.43.0
+

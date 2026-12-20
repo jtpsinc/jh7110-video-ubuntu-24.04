@@ -1,0 +1,198 @@
+From 24addcfacf17d004e144ea21027357b84a11dfea Mon Sep 17 00:00:00 2001
+From: jtpsinc <111798548+jtpsinc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:52:09 -0600
+Subject: [PATCH 05/11] media: chips-media: wave5: Take the timestamp from the
+ picture's own data
+
+The driver looked up the timestamp with the firmware's current read pointer. When
+a result is fetched late, that pointer is already in the next picture, and two
+pictures get the same timestamp. Use the address where the decoded picture
+starts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/chips-media/wave5/wave5-hw.c     |  1 +
+ .../chips-media/wave5/wave5-regdefine.h       |  9 +--
+ .../chips-media/wave5/wave5-vpu-dec.c         | 67 ++++++++++++++++++-
+ .../platform/chips-media/wave5/wave5-vpuapi.h | 13 ++++
+ 4 files changed, 83 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-hw.c b/drivers/media/platform/chips-media/wave5/wave5-hw.c
+index 02e1b793e..4a038b5b8 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-hw.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-hw.c
+@@ -1078,6 +1078,7 @@ int wave5_vpu_dec_get_result(struct vpu_instance *inst, struct dec_output_info *
+ 			result->decoded_poc = vpu_read_reg(inst->dev, W5_RET_DEC_PIC_POC);
+ 	}
+ 
++	result->au_start = vpu_read_reg(inst->dev, W5_RET_DEC_AU_START_POS);
+ 	result->sequence_changed = vpu_read_reg(inst->dev, W5_RET_DEC_NOTIFICATION);
+ 	reg_val = vpu_read_reg(inst->dev, W5_RET_DEC_PIC_SIZE);
+ 	result->dec_pic_width = reg_val >> 16;
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-regdefine.h b/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
+index 557344754..6c8b1ec76 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-regdefine.h
+@@ -397,12 +397,9 @@ enum query_opt {
+ #define W5_RET_DEC_PIC_SIZE                 (W5_REG_BASE + 0x014C)
+ #define W5_RET_DEC_CROP_TOP_BOTTOM          (W5_REG_BASE + 0x0150)
+ #define W5_RET_DEC_CROP_LEFT_RIGHT          (W5_REG_BASE + 0x0154)
+-/*
+- * #define W5_RET_DEC_AU_START_POS             (W5_REG_BASE + 0x0158)
+- * => Access unit (AU) Bitstream start position
+- * #define W5_RET_DEC_AU_END_POS               (W5_REG_BASE + 0x015C)
+- * => Access unit (AU) Bitstream end position
+- */
++/* Access unit (AU) Bitstream start and end position */
++#define W5_RET_DEC_AU_START_POS             (W5_REG_BASE + 0x0158)
++#define W5_RET_DEC_AU_END_POS               (W5_REG_BASE + 0x015C)
+ 
+ /*
+  * Decoded picture type:
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+index c35ffb173..1538f3128 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+@@ -177,6 +177,66 @@ static bool wave5_last_src_buffer_consumed(struct v4l2_m2m_ctx *m2m_ctx)
+ 	return vpu_buf->consumed;
+ }
+ 
++static void wave5_add_src_pos(struct vpu_instance *inst, dma_addr_t start, size_t size,
++			      u64 timestamp)
++{
++	struct wave5_src_pos *pos;
++	unsigned long flags;
++
++	spin_lock_irqsave(&inst->src_pos_lock, flags);
++	pos = &inst->src_pos[inst->src_pos_head++ % WAVE5_MAX_SRC_POS];
++	pos->start = start;
++	pos->size = size;
++	pos->timestamp = timestamp;
++	if (inst->src_pos_head - inst->src_pos_tail > WAVE5_MAX_SRC_POS)
++		inst->src_pos_tail = inst->src_pos_head - WAVE5_MAX_SRC_POS;
++	spin_unlock_irqrestore(&inst->src_pos_lock, flags);
++}
++
++static void wave5_clear_src_pos(struct vpu_instance *inst)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&inst->src_pos_lock, flags);
++	inst->src_pos_tail = inst->src_pos_head;
++	spin_unlock_irqrestore(&inst->src_pos_lock, flags);
++}
++
++/*
++ * The firmware works ahead: when the result of a picture is fetched late, its
++ * read pointer is already past the next one. So find the source buffer, and
++ * with it the timestamp, by the place of the picture itself. Pictures come in
++ * the order of the bitstream, so everything before the match is done with.
++ */
++static bool wave5_find_timestamp(struct vpu_instance *inst, dma_addr_t au_start,
++				 u64 *timestamp)
++{
++	struct vpu_buf *ring = &inst->bitstream_vbuf;
++	unsigned long flags;
++	bool found = false;
++	unsigned int i;
++
++	if (au_start < ring->daddr || au_start >= ring->daddr + ring->size)
++		return false;
++
++	spin_lock_irqsave(&inst->src_pos_lock, flags);
++	for (i = inst->src_pos_tail; i != inst->src_pos_head; i++) {
++		struct wave5_src_pos *pos = &inst->src_pos[i % WAVE5_MAX_SRC_POS];
++		size_t offset = au_start >= pos->start ? au_start - pos->start :
++				au_start + ring->size - pos->start;
++
++		if (offset < pos->size) {
++			*timestamp = pos->timestamp;
++			inst->src_pos_tail = i;
++			found = true;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&inst->src_pos_lock, flags);
++
++	return found;
++}
++
+ static void wave5_handle_src_buffer(struct vpu_instance *inst, dma_addr_t rd_ptr)
+ {
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+@@ -397,7 +457,9 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 						       dec_info.index_frame_decoded);
+ 		if (vb) {
+ 			dec_buf = to_vb2_v4l2_buffer(vb);
+-			dec_buf->vb2_buf.timestamp = inst->timestamp;
++			if (!wave5_find_timestamp(inst, dec_info.au_start,
++						  &dec_buf->vb2_buf.timestamp))
++				dec_buf->vb2_buf.timestamp = inst->timestamp;
+ 		} else {
+ 			dev_warn(inst->dev->dev, "%s: invalid decoded frame index %i",
+ 				 __func__, dec_info.index_frame_decoded);
+@@ -1255,6 +1317,7 @@ static int fill_ringbuffer(struct vpu_instance *inst)
+ 			return ret;
+ 		}
+ 
++		wave5_add_src_pos(inst, wr_ptr, src_size, vbuf->vb2_buf.timestamp);
+ 		ret = wave5_vpu_dec_update_bitstream_buffer(inst, src_size);
+ 		if (ret) {
+ 			dev_dbg(inst->dev->dev,
+@@ -1490,6 +1553,7 @@ static int streamoff_output(struct vb2_queue *q)
+ 		return ret;
+ 
+ 	/* Reset the ring buffer information */
++	wave5_clear_src_pos(inst);
+ 	new_rd_ptr = wave5_vpu_dec_get_rd_ptr(inst);
+ 	inst->last_rd_ptr = new_rd_ptr;
+ 	inst->codec_info->dec_info.stream_rd_ptr = new_rd_ptr;
+@@ -1908,6 +1972,7 @@ static int wave5_vpu_open_dec(struct file *filp)
+ 	inst->ops = &wave5_vpu_dec_inst_ops;
+ 
+ 	spin_lock_init(&inst->state_spinlock);
++	spin_lock_init(&inst->src_pos_lock);
+ 	mutex_init(&inst->feed_lock);
+ 	INIT_LIST_HEAD(&inst->avail_src_bufs);
+ 
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+index 7b08fef58..a2da530bd 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -424,6 +424,7 @@ struct dec_output_info {
+ 	int temporal_id; /* temporal ID of the picture */
+ 	dma_addr_t rd_ptr; /* stream buffer read pointer for the current decoder instance */
+ 	dma_addr_t wr_ptr; /* stream buffer write pointer for the current decoder instance */
++	dma_addr_t au_start; /* where the decoded picture starts in the stream buffer */
+ 	struct frame_buffer disp_frame;
+ 	u32 frame_display_flag; /* it reports a frame buffer flag to be displayed */
+ 	/**
+@@ -780,6 +781,15 @@ struct vpu_instance_ops {
+ 	void (*finish_process)(struct vpu_instance *inst);
+ };
+ 
++/* Where the data of a source buffer went in the stream buffer, and its timestamp */
++struct wave5_src_pos {
++	dma_addr_t start;
++	size_t size;
++	u64 timestamp;
++};
++
++#define WAVE5_MAX_SRC_POS 64
++
+ struct vpu_instance {
+ 	struct list_head list;
+ 	struct v4l2_fh v4l2_fh;
+@@ -828,6 +838,9 @@ struct vpu_instance {
+ 	bool empty_queue;
+ 	struct vpu_buf bitstream_vbuf;
+ 	dma_addr_t last_rd_ptr;
++	struct wave5_src_pos src_pos[WAVE5_MAX_SRC_POS]; /* oldest at src_pos_tail */
++	unsigned int src_pos_head, src_pos_tail;
++	spinlock_t src_pos_lock; /* protects src_pos */
+ 	size_t remaining_consumed_bytes;
+ 	bool needs_reallocation;
+ 
+-- 
+2.43.0
+

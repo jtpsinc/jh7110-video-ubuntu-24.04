@@ -1,0 +1,126 @@
+From 015777494c3efa2d274e80a3bf1a5e4022cc1c36 Mon Sep 17 00:00:00 2001
+From: jtpsinc <111798548+jtpsinc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:03:32 -0600
+Subject: [PATCH 10/11] media: chips-media: wave5: Don't run out of buffers at
+ the end of a video
+
+job_ready() asks for as many free picture buffers as the video can ever need. At
+the end of a video, ffmpeg keeps all pictures until it has got the last one, so
+the driver waited for buffers that never came back, and both waited forever. Count
+exactly in that case: a command needs one free buffer, and none after everything
+has been decoded, when it only gets the last pictures out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../chips-media/wave5/wave5-vpu-dec.c         | 37 ++++++++++++++++++-
+ .../platform/chips-media/wave5/wave5-vpuapi.h |  1 +
+ 2 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+index 030839a23..2edfbb3f8 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+@@ -456,6 +456,8 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 	dev_dbg(inst->dev->dev, "%s: rd_ptr %pad wr_ptr %pad", __func__, &dec_info.rd_ptr,
+ 		&dec_info.wr_ptr);
+ 	wave5_handle_src_buffer(inst, dec_info.rd_ptr);
++	if (dec_info.index_frame_decoded >= 0)
++		atomic_inc(&inst->pics_waiting);
+ 	atomic_dec(&inst->cmds_in_flight);
+ 	if (dec_info.sequence_changed)
+ 		inst->size_changed = true;
+@@ -492,6 +494,7 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 		if (!disp_buf)
+ 			dev_warn(inst->dev->dev, "%s: invalid display frame index %i",
+ 				 __func__, dec_info.index_frame_display);
++		atomic_dec_if_positive(&inst->pics_waiting);
+ 	}
+ 
+ 	/* If there is anything to display, do that now */
+@@ -563,10 +566,12 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 		v4l2_m2m_try_schedule(m2m_ctx);
+ 	}
+ 
+-	/* device_run() may have waited for this result */
++	/* device_run() may have waited for this result, or job_ready() at the end */
+ 	if (inst->wait_result && (dec_info.index_frame_decoded >= 0 || inst->eos)) {
+ 		inst->wait_result = false;
+ 		v4l2_m2m_try_schedule(m2m_ctx);
++	} else if (m2m_ctx->is_draining) {
++		v4l2_m2m_try_schedule(m2m_ctx);
+ 	}
+ }
+ 
+@@ -1595,6 +1600,7 @@ static int streamoff_output(struct vb2_queue *q)
+ 	ret = wave5_vpu_flush_instance(inst);
+ 	mutex_lock(&inst->result_lock);
+ 	atomic_set(&inst->cmds_in_flight, 0);
++	atomic_set(&inst->pics_waiting, 0);
+ 	inst->size_changed = false;
+ 	mutex_unlock(&inst->result_lock);
+ 	if (ret)
+@@ -1918,6 +1924,7 @@ static void wave5_vpu_dec_device_run(void *priv)
+ 		/* A command that found a new size gives a second result later */
+ 		mutex_lock(&inst->result_lock);
+ 		atomic_set(&inst->cmds_in_flight, q_status.instance_queue_count);
++		atomic_set(&inst->pics_waiting, 0);
+ 		inst->size_changed = false;
+ 		mutex_unlock(&inst->result_lock);
+ 
+@@ -2016,6 +2023,32 @@ static void wave5_vpu_dec_job_abort(void *priv)
+ 	wave5_vpu_dec_finish_open_job(inst);
+ }
+ 
++/*
++ * A command needs a free buffer for the picture that it decodes. The queue also
++ * has the buffers of pictures that are decoded, but not output yet. Usually, ask
++ * for as many buffers as the video can ever need. At the end of the video that
++ * would be too many: the application may keep all pictures until it has got the
++ * last one. Then count exactly. When everything is decoded, the commands that
++ * get the last pictures out don't need a buffer at all.
++ */
++static bool wave5_vpu_dec_has_free_buffer(struct vpu_instance *inst)
++{
++	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
++	unsigned int ready = v4l2_m2m_num_dst_bufs_ready(m2m_ctx);
++	unsigned int cmds = atomic_read(&inst->cmds_in_flight);
++
++	if (ready >= inst->fbc_buf_count - 1)
++		return true;
++
++	if (inst->state != VPU_INST_STATE_PIC_RUN || !wave5_is_draining_or_eos(inst))
++		return false;
++
++	if (!m2m_ctx->last_src_buf && !inst->queuing_num && !cmds)
++		return true;
++
++	return ready > atomic_read(&inst->pics_waiting) + cmds;
++}
++
+ static int wave5_vpu_dec_job_ready(void *priv)
+ {
+ 	struct vpu_instance *inst = priv;
+@@ -2044,7 +2077,7 @@ static int wave5_vpu_dec_job_ready(void *priv)
+ 		if (!m2m_ctx->cap_q_ctx.q.streaming) {
+ 			dev_dbg(inst->dev->dev, "CAPTURE queue must be streaming to queue jobs!\n");
+ 			break;
+-		} else if (v4l2_m2m_num_dst_bufs_ready(m2m_ctx) < (inst->fbc_buf_count - 1)) {
++		} else if (!wave5_vpu_dec_has_free_buffer(inst)) {
+ 			dev_dbg(inst->dev->dev,
+ 				"No capture buffer ready to decode!\n");
+ 			break;
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+index 3d942f2b7..3edf75d2b 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -836,6 +836,7 @@ struct vpu_instance {
+ 	bool retry; /* retry to feed bitstream if failure reason is WAVE5_SYSERR_QUEUEING_FAIL*/
+ 	int queuing_num; /* count of bitstream queued */
+ 	atomic_t cmds_in_flight; /* DEC_PIC commands whose result isn't in yet */
++	atomic_t pics_waiting; /* pictures that are decoded, but not output yet */
+ 	struct mutex result_lock; /* a result and the source buffers it consumed */
+ 	bool wait_result; /* no more commands until the next result or source buffer */
+ 	struct mutex run_lock; /* held while device_run() works */
+-- 
+2.43.0
+

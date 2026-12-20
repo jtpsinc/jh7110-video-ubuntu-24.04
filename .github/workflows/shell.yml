@@ -1,0 +1,25 @@
+name: Shell checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check shell syntax and run ShellCheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            case "$(head -n 1 "$file")" in
+              '#!/bin/sh'*) lang=sh ;;
+              '#!'*bash*) lang=bash ;;
+              *) [[ $file == *.sh ]] || continue; lang=bash ;;
+            esac
+            echo "Checking $file"
+            "$lang" -n "$file"
+            shellcheck --shell="$lang" --severity=error "$file"
+          done < <(git ls-files -z '*.sh' 'files/*')

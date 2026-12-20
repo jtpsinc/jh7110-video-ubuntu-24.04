@@ -1,0 +1,77 @@
+From 2f6bbf5f06dfa46ff6d0f656472fa901206870d6 Mon Sep 17 00:00:00 2001
+From: jtpsinc <111798548+jtpsinc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:52:07 -0600
+Subject: [PATCH 04/11] media: chips-media: wave5: Enable runtime PM before
+ registering the devices
+
+udev opens a video device as soon as it is registered. Runtime PM wasn't enabled
+at that time, which gave "Runtime PM usage count underflow". Also release the
+VPU's memory when requesting the interrupt fails.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../platform/chips-media/wave5/wave5-vpu.c    | 28 +++++++++++++------
+ 1 file changed, 19 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu.c b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+index f7940b91f..9441f5304 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu.c
+@@ -398,14 +398,25 @@ static int wave5_vpu_probe(struct platform_device *pdev)
+ 						wave5_vpu_irq_thread, IRQF_ONESHOT, "vpu_irq", dev);
+ 		if (ret) {
+ 			dev_err(&pdev->dev, "Register interrupt handler, fail: %d\n", ret);
+-			goto err_enc_unreg;
++			goto err_vdi_release;
+ 		}
+ 	}
+ 
++	/*
++	 * The video devices can be opened as soon as they are registered, and udev
++	 * does so. Have runtime PM ready by then: the clocks are on, and the VPU
++	 * stays awake until it has its firmware.
++	 */
++	pm_runtime_set_autosuspend_delay(&pdev->dev, 500);
++	pm_runtime_use_autosuspend(&pdev->dev);
++	pm_runtime_set_active(&pdev->dev);
++	pm_runtime_get_noresume(&pdev->dev);
++	pm_runtime_enable(&pdev->dev);
++
+ 	ret = v4l2_device_register(&pdev->dev, &dev->v4l2_dev);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "v4l2_device_register, fail: %d\n", ret);
+-		goto err_irq_release;
++		goto err_pm_disable;
+ 	}
+ 
+ 	if (match_data->flags & WAVE5_IS_DEC) {
+@@ -435,12 +446,7 @@ static int wave5_vpu_probe(struct platform_device *pdev)
+ 	dev_info(&pdev->dev, "Product Code:      0x%x\n", dev->product_code);
+ 	dev_info(&pdev->dev, "Firmware Revision: %u\n", fw_revision);
+ 
+-	pm_runtime_set_autosuspend_delay(&pdev->dev, 500);
+-	pm_runtime_use_autosuspend(&pdev->dev);
+-	/* The clocks are on and the firmware is running: start out active */
+-	pm_runtime_set_active(&pdev->dev);
+-	pm_runtime_mark_last_busy(&pdev->dev);
+-	pm_runtime_enable(&pdev->dev);
++	pm_runtime_put_autosuspend(&pdev->dev);
+ 
+ 	return 0;
+ 
+@@ -452,7 +458,11 @@ err_dec_unreg:
+ 		wave5_vpu_dec_unregister_device(dev);
+ err_v4l2_unregister:
+ 	v4l2_device_unregister(&dev->v4l2_dev);
+-err_irq_release:
++err_pm_disable:
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_put_noidle(&pdev->dev);
++	pm_runtime_dont_use_autosuspend(&pdev->dev);
++	pm_runtime_set_suspended(&pdev->dev);
+ 	if (dev->irq < 0)
+ 		kthread_destroy_worker(dev->worker);
+ err_vdi_release:
+-- 
+2.43.0
+

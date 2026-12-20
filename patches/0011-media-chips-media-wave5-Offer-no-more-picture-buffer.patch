@@ -1,0 +1,40 @@
+From fde445e69cea9230e5f102c32b7152e38b6162b8 Mon Sep 17 00:00:00 2001
+From: jtpsinc <111798548+jtpsinc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 21:21:15 -0600
+Subject: [PATCH 11/11] media: chips-media: wave5: Offer no more picture
+ buffers than the decoder takes
+
+An application could get 32 buffers, but the driver only registers up to 31, so
+decoding never started ("Framebuffer preparation, fail: -22").
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+index 2edfbb3f8..63909ad28 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+@@ -1095,9 +1095,18 @@ static int wave5_vpu_dec_queue_setup(struct vb2_queue *q, unsigned int *num_buff
+ 		sizes[0] = inst_format.plane_fmt[0].sizeimage;
+ 		dev_dbg(inst->dev->dev, "%s: size[0]: %u\n", __func__, sizes[0]);
+ 	} else if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
++		/* wave5_vpu_dec_register_frame_buffer_ex() takes one less than vb2 */
++		unsigned int room = WAVE5_MAX_FBS - 1 - vb2_get_num_buffers(q);
++
++		if (!room)
++			return -ENOBUFS;
++
+ 		if (*num_buffers < inst->fbc_buf_count)
+ 			*num_buffers = inst->fbc_buf_count;
+ 
++		if (*num_buffers > room)
++			*num_buffers = room;
++
+ 		for (i = 0; i < *num_planes; i++) {
+ 			sizes[i] = inst_format.plane_fmt[i].sizeimage;
+ 			dev_dbg(inst->dev->dev, "%s: size[%u]: %u\n", __func__, i, sizes[i]);
+-- 
+2.43.0
+

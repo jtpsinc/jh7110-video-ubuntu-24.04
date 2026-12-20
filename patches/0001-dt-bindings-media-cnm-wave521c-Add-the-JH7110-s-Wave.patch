@@ -1,0 +1,112 @@
+From 0a4c562feadbbcac52abb2703e9140b9a153daa6 Mon Sep 17 00:00:00 2001
+From: jtpsinc <111798548+jtpsinc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:51:57 -0600
+Subject: [PATCH 01/11] dt-bindings: media: cnm,wave521c: Add the JH7110's
+ Wave511
+
+The StarFive JH7110 has a Chips&Media Wave511, a decoder from the same family
+as the Wave521C. It has a clock and a reset line for each of its blocks, and an
+SRAM that only the VPU can reach. It doesn't see the CPU's caches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/media/cnm,wave521c.yaml          | 63 +++++++++++++++++--
+ 1 file changed, 57 insertions(+), 6 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/media/cnm,wave521c.yaml b/Documentation/devicetree/bindings/media/cnm,wave521c.yaml
+index 6cd33dfd0..61024ff59 100644
+--- a/Documentation/devicetree/bindings/media/cnm,wave521c.yaml
++++ b/Documentation/devicetree/bindings/media/cnm,wave521c.yaml
+@@ -15,17 +15,30 @@ description:
+ 
+ properties:
+   compatible:
+-    items:
+-      - enum:
+-          - ti,j721s2-wave521c
+-      - const: cnm,wave521c
++    oneOf:
++      - items:
++          - enum:
++              - ti,j721s2-wave521c
++          - const: cnm,wave521c
++      - const: starfive,jh7110-wave511
+ 
+   reg:
+     maxItems: 1
+ 
+   clocks:
++    minItems: 1
++    maxItems: 6
++
++  clock-names:
+     items:
+-      - description: VCODEC clock
++      - const: axi
++      - const: bpu
++      - const: vce
++      - const: apb
++      - const: noc_bus
++      - const: main
++
++  dma-noncoherent: true
+ 
+   interrupts:
+     maxItems: 1
+@@ -34,7 +47,16 @@ properties:
+     maxItems: 1
+ 
+   resets:
+-    maxItems: 1
++    minItems: 1
++    maxItems: 5
++
++  reset-names:
++    items:
++      - const: axi
++      - const: bpu
++      - const: vce
++      - const: apb
++      - const: sram
+ 
+   sram:
+     maxItems: 1
+@@ -48,6 +70,35 @@ required:
+   - reg
+   - clocks
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: starfive,jh7110-wave511
++    then:
++      properties:
++        clocks:
++          minItems: 6
++        resets:
++          minItems: 5
++        # This one has its own SRAM, which only the VPU can reach
++        sram: false
++      required:
++        - clock-names
++        - interrupts
++        - power-domains
++        - resets
++        - reset-names
++    else:
++      properties:
++        clocks:
++          maxItems: 1
++        clock-names: false
++        resets:
++          maxItems: 1
++        reset-names: false
++
+ additionalProperties: false
+ 
+ examples:
+-- 
+2.43.0
+

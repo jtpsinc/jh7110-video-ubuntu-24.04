@@ -1,0 +1,96 @@
+From 18a9725b9b375da8a3c88c7483af6c6584325073 Mon Sep 17 00:00:00 2001
+From: jtpsinc <111798548+jtpsinc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:52:12 -0600
+Subject: [PATCH 06/11] media: chips-media: wave5: Cached picture buffers for
+ the Wave511
+
+Without this, the pictures are in uncached memory and copying them out takes
+several times as long as decoding them. Let videobuf2 sync cached memory
+instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../chips-media/wave5/wave5-vpu-dec.c         | 37 ++++++++++++++++++-
+ .../platform/chips-media/wave5/wave5-vpuapi.h |  2 +
+ 2 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+index 1538f3128..f342c2491 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/pm_runtime.h>
++#include <linux/property.h>
+ #include "wave5-helper.h"
+ 
+ #define VPU_DEC_DEV_NAME "C&M Wave5 VPU decoder"
+@@ -1675,9 +1676,36 @@ static void wave5_set_default_format(struct v4l2_pix_format_mplane *src_fmt,
+ 			     &dec_raw_frmsize);
+ }
+ 
++/*
++ * Without hardware coherency, coherent memory is uncached: copying a picture out
++ * of it takes several times as long as decoding it. Give the pictures cached
++ * memory instead. videobuf2 then does the cache maintenance when a buffer is
++ * queued and when it is done.
++ */
++static void *wave5_vpu_dec_alloc_cached(struct vb2_buffer *vb, struct device *dev,
++					unsigned long size)
++{
++	struct vb2_queue *q = vb->vb2_queue;
++	bool non_coherent_mem = q->non_coherent_mem;
++	void *mem_priv;
++
++	q->non_coherent_mem = true;
++	mem_priv = vb2_dma_contig_memops.alloc(vb, dev, size);
++	q->non_coherent_mem = non_coherent_mem;
++
++	return mem_priv;
++}
++
+ static int wave5_vpu_dec_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_vq)
+ {
+-	return wave5_vpu_queue_init(priv, src_vq, dst_vq, &wave5_vpu_dec_vb2_ops);
++	struct vpu_instance *inst = priv;
++	int ret;
++
++	ret = wave5_vpu_queue_init(priv, src_vq, dst_vq, &wave5_vpu_dec_vb2_ops);
++	if (!ret && inst->dev->cached_pictures)
++		dst_vq->mem_ops = &inst->dev->cached_memops;
++
++	return ret;
+ }
+ 
+ static const struct vpu_instance_ops wave5_vpu_dec_inst_ops = {
+@@ -2110,6 +2138,13 @@ int wave5_vpu_dec_register_device(struct vpu_device *dev)
+ 	if (dev->product_code == WAVE515_CODE)
+ 		wave5_vdi_allocate_sram(dev);
+ 
++	if (dev->product_code == WAVE511_CODE &&
++	    device_get_dma_attr(dev->dev) == DEV_DMA_NON_COHERENT) {
++		dev->cached_memops = vb2_dma_contig_memops;
++		dev->cached_memops.alloc = wave5_vpu_dec_alloc_cached;
++		dev->cached_pictures = true;
++	}
++
+ 	vdev_dec = devm_kzalloc_obj(dev->v4l2_dev.dev, *vdev_dec);
+ 	if (!vdev_dec)
+ 		return -ENOMEM;
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+index a2da530bd..aecd88e38 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -745,6 +745,8 @@ struct vpu_device {
+ 	struct device *dev;
+ 	struct v4l2_device v4l2_dev;
+ 	struct v4l2_m2m_dev *v4l2_m2m_dec_dev;
++	struct vb2_mem_ops cached_memops; /* for the pictures, if cached_pictures */
++	bool cached_pictures;
+ 	struct v4l2_m2m_dev *v4l2_m2m_enc_dev;
+ 	struct list_head instances;
+ 	struct video_device *video_dev_dec;
+-- 
+2.43.0
+

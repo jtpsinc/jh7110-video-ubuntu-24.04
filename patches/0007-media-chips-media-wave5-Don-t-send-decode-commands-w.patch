@@ -1,0 +1,248 @@
+From 4484d41a3158da70b9847d3af42ad4ded1b59664 Mon Sep 17 00:00:00 2001
+From: jtpsinc <111798548+jtpsinc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:52:15 -0600
+Subject: [PATCH 07/11] media: chips-media: wave5: Don't send decode commands
+ without data
+
+The driver compared the number of queued commands with the number of source
+buffers to find out whether the firmware has work left. A picture whose result
+wasn't handled yet looked like waiting data, so commands without data were
+queued behind it (result: PIC_VCL_NOT_FOUND). Such a command can damage the
+picture that is being decoded at the same time: with HEVC 1080p, 43 of 55 runs
+with such commands had damaged pictures, and 0 of 41 runs without them.
+
+Count the commands in flight and wait for their results instead.
+
+Also don't tell the firmware about the end of the stream before it has the data
+of the last source buffer. It output the last pictures in the wrong order then,
+and players dropped one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../chips-media/wave5/wave5-vpu-dec.c         | 80 +++++++++++++++++--
+ .../platform/chips-media/wave5/wave5-vpuapi.h |  3 +
+ 2 files changed, 75 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+index f342c2491..9e652abcb 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+@@ -430,8 +430,10 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 
+ 	dev_dbg(inst->dev->dev, "%s: Fetch output info from firmware.", __func__);
+ 
++	mutex_lock(&inst->result_lock);
+ 	ret = wave5_vpu_dec_get_output_info(inst, &dec_info);
+ 	if (ret) {
++		mutex_unlock(&inst->result_lock);
+ 		dev_dbg(inst->dev->dev, "%s: could not get output info.", __func__);
+ 		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
+ 		return;
+@@ -440,6 +442,8 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 	dev_dbg(inst->dev->dev, "%s: rd_ptr %pad wr_ptr %pad", __func__, &dec_info.rd_ptr,
+ 		&dec_info.wr_ptr);
+ 	wave5_handle_src_buffer(inst, dec_info.rd_ptr);
++	atomic_dec(&inst->cmds_in_flight);
++	mutex_unlock(&inst->result_lock);
+ 
+ 	dev_dbg(inst->dev->dev, "%s: dec_info dec_idx %i disp_idx %i", __func__,
+ 		dec_info.index_frame_decoded, dec_info.index_frame_display);
+@@ -542,6 +546,12 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 		inst->queuing_fail = false;
+ 		v4l2_m2m_try_schedule(m2m_ctx);
+ 	}
++
++	/* device_run() may have waited for this result */
++	if (inst->wait_result && (dec_info.index_frame_decoded >= 0 || inst->eos)) {
++		inst->wait_result = false;
++		v4l2_m2m_try_schedule(m2m_ctx);
++	}
+ }
+ 
+ static int wave5_vpu_dec_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
+@@ -867,6 +877,14 @@ static int wave5_vpu_dec_s_selection(struct file *file, void *fh, struct v4l2_se
+ 	return 0;
+ }
+ 
++/* Has the firmware got the data of every source buffer? */
++static bool wave5_vpu_dec_has_all_data(struct vpu_instance *inst)
++{
++	struct vb2_v4l2_buffer *last = v4l2_m2m_last_src_buf(inst->v4l2_fh.m2m_ctx);
++
++	return !last || wave5_to_vpu_src_buf(last)->consumed;
++}
++
+ static int wave5_vpu_dec_stop(struct vpu_instance *inst)
+ {
+ 	int ret = 0;
+@@ -893,7 +911,13 @@ static int wave5_vpu_dec_stop(struct vpu_instance *inst)
+ 		 * device must be resumed first to avoid an asynchronous SError.
+ 		 */
+ 		pm_runtime_resume_and_get(inst->dev->dev);
+-		ret = wave5_vpu_dec_set_eos_on_firmware(inst);
++		/*
++		 * If the firmware hears of the end before it has the last
++		 * pictures, it outputs the later ones first. In that case
++		 * device_run() or the last result tell it.
++		 */
++		if (wave5_vpu_dec_has_all_data(inst))
++			ret = wave5_vpu_dec_set_eos_on_firmware(inst);
+ 		pm_runtime_put_autosuspend(inst->dev->dev);
+ 		if (ret)
+ 			return ret;
+@@ -914,6 +938,7 @@ static int wave5_vpu_dec_stop(struct vpu_instance *inst)
+ 	 * the capture queue.
+ 	 */
+ 	inst->eos = true;
++	inst->wait_result = false;
+ 
+ 	if (m2m_ctx->has_stopped)
+ 		goto unlock_and_return;
+@@ -1332,6 +1357,7 @@ static int fill_ringbuffer(struct vpu_instance *inst)
+ 		/* Don't write buffers passed the last one while draining. */
+ 		if (v4l2_m2m_is_last_draining_src_buf(m2m_ctx, vbuf)) {
+ 			dev_dbg(inst->dev->dev, "last src buffer written to the ring buffer\n");
++			inst->queuing_num++;
+ 			break;
+ 		}
+ 
+@@ -1426,6 +1452,7 @@ static void wave5_vpu_dec_buf_queue(struct vb2_buffer *vb)
+ 		wave5_vpu_dec_buf_queue_src(vb);
+ 		if (inst->empty_queue)
+ 			inst->empty_queue = false;
++		inst->wait_result = false;
+ 	} else if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		wave5_vpu_dec_buf_queue_dst(vb);
+ 	}
+@@ -1553,6 +1580,8 @@ static int streamoff_output(struct vb2_queue *q)
+ 	if (ret)
+ 		return ret;
+ 
++	atomic_set(&inst->cmds_in_flight, 0);
++
+ 	/* Reset the ring buffer information */
+ 	wave5_clear_src_pos(inst);
+ 	new_rd_ptr = wave5_vpu_dec_get_rd_ptr(inst);
+@@ -1651,6 +1680,7 @@ static void wave5_vpu_dec_stop_streaming(struct vb2_queue *q)
+ 		streamoff_capture(q);
+ 
+ 	inst->empty_queue = false;
++	inst->wait_result = false;
+ 	inst->sent_eos = false;
+ 	pm_runtime_put_autosuspend(inst->dev->dev);
+ }
+@@ -1757,6 +1787,37 @@ static bool wave5_is_draining_or_eos(struct vpu_instance *inst)
+ 	return m2m_ctx->is_draining || inst->eos;
+ }
+ 
++/*
++ * The firmware has all the data there is, for as many pictures as it has
++ * commands. More commands are only of use when those leave something behind, or
++ * to get the last pictures out at the end. Their results show that. Don't send
++ * one before: a command that finds no data can damage the picture that is being
++ * decoded at that time.
++ */
++static bool wave5_vpu_dec_wait_for_result(struct vpu_instance *inst)
++{
++	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
++	bool wait;
++
++	mutex_lock(&inst->result_lock);
++	/* The next source buffer or result resets this, also during the check */
++	inst->wait_result = true;
++	smp_mb();
++	if (atomic_read(&inst->cmds_in_flight) > 0)
++		wait = true;
++	else
++		wait = !inst->eos && !v4l2_m2m_num_src_bufs_ready(m2m_ctx);
++	if (!wait)
++		inst->wait_result = false;
++	mutex_unlock(&inst->result_lock);
++
++	if (!wait && inst->eos && !inst->codec_info->dec_info.stream_endflag &&
++	    wave5_vpu_dec_has_all_data(inst))
++		wave5_vpu_dec_set_eos_on_firmware(inst);
++
++	return wait;
++}
++
+ static void wave5_vpu_dec_device_run(void *priv)
+ {
+ 	struct vpu_instance *inst = priv;
+@@ -1773,14 +1834,11 @@ static void wave5_vpu_dec_device_run(void *priv)
+ 		if (ret < 0) {
+ 			dev_warn(inst->dev->dev, "Filling ring buffer failed\n");
+ 			goto finish_job_and_return;
+-		} else if (!inst->eos &&
+-				inst->queuing_num == 0 &&
+-				inst->state == VPU_INST_STATE_PIC_RUN) {
+-			wave5_vpu_dec_give_command(inst, DEC_GET_QUEUE_STATUS, &q_status);
+-			if (q_status.instance_queue_count == v4l2_m2m_num_src_bufs_ready(m2m_ctx)) {
++		} else if (inst->queuing_num == 0 &&
++			   inst->state == VPU_INST_STATE_PIC_RUN) {
++			if (wave5_vpu_dec_wait_for_result(inst)) {
+ 				dev_dbg(inst->dev->dev, "%s: no bitstream, skip\n",
+ 					__func__);
+-				inst->empty_queue = true;
+ 				goto finish_job_and_return;
+ 			}
+ 		}
+@@ -1847,8 +1905,10 @@ static void wave5_vpu_dec_device_run(void *priv)
+ 
+ 		fallthrough;
+ 	case VPU_INST_STATE_PIC_RUN:
++		atomic_inc(&inst->cmds_in_flight);
+ 		ret = start_decode(inst, &fail_res);
+ 		if (ret) {
++			atomic_dec(&inst->cmds_in_flight);
+ 			dev_err(inst->dev->dev,
+ 				"Frame decoding on m2m context (%p), fail: %d (result: %d)\n",
+ 				m2m_ctx, ret, fail_res);
+@@ -1856,11 +1916,12 @@ static void wave5_vpu_dec_device_run(void *priv)
+ 		}
+ 
+ 		if (fail_res == WAVE5_SYSERR_QUEUEING_FAIL) {
++			atomic_dec(&inst->cmds_in_flight);
+ 			inst->retry = true;
+ 			inst->queuing_fail = true;
+ 		} else {
+ 			inst->retry = false;
+-			if (!inst->eos)
++			if (inst->queuing_num > 0)
+ 				inst->queuing_num--;
+ 			cmd_issued = true;
+ 		}
+@@ -1964,6 +2025,8 @@ static int wave5_vpu_dec_job_ready(void *priv)
+ 			   !wave5_is_draining_or_eos(inst) &&
+ 			   inst->queuing_fail) {
+ 			break;
++		} else if (inst->state == VPU_INST_STATE_PIC_RUN && inst->wait_result) {
++			break;
+ 		}
+ 		ret = 1;
+ 		break;
+@@ -2002,6 +2065,7 @@ static int wave5_vpu_open_dec(struct file *filp)
+ 	spin_lock_init(&inst->state_spinlock);
+ 	spin_lock_init(&inst->src_pos_lock);
+ 	mutex_init(&inst->feed_lock);
++	mutex_init(&inst->result_lock);
+ 	INIT_LIST_HEAD(&inst->avail_src_bufs);
+ 
+ 	inst->codec_info = kzalloc_obj(*inst->codec_info);
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+index aecd88e38..ac5e758ea 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -835,6 +835,9 @@ struct vpu_instance {
+ 	bool sent_eos; /* check if EOS is sent to application */
+ 	bool retry; /* retry to feed bitstream if failure reason is WAVE5_SYSERR_QUEUEING_FAIL*/
+ 	int queuing_num; /* count of bitstream queued */
++	atomic_t cmds_in_flight; /* DEC_PIC commands whose result isn't in yet */
++	struct mutex result_lock; /* a result and the source buffers it consumed */
++	bool wait_result; /* no more commands until the next result or source buffer */
+ 	struct mutex feed_lock; /* lock for feeding bitstream buffers */
+ 	bool queuing_fail; /* if there is the queuing failure */
+ 	bool empty_queue;
+-- 
+2.43.0
+

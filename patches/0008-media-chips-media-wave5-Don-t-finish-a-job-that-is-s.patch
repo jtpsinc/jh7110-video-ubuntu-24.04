@@ -1,0 +1,234 @@
+From 1e3827218c843d80724b1ccab44c2dd72af08b60 Mon Sep 17 00:00:00 2001
+From: jtpsinc <111798548+jtpsinc@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:52:18 -0600
+Subject: [PATCH 08/11] media: chips-media: wave5: Don't finish a job that is
+ still running
+
+job_abort() and the interrupt thread finished the m2m job while device_run() was
+still copying a source buffer into the ring buffer. STREAMOFF or close then freed
+the buffer and the kernel oopsed in wave5_vdi_write_memory(). Only finish jobs
+that device_run() has left open.
+
+A flush or close also gave up after 11 tries in half a millisecond, while one
+picture takes several milliseconds. Wait up to 300 ms.
+
+When a command finds a new picture size, it gives one result for that and another
+one after it got the new frame buffers. Take the number of commands from the
+firmware at that point.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../chips-media/wave5/wave5-vpu-dec.c         | 42 ++++++++++++++-----
+ .../platform/chips-media/wave5/wave5-vpuapi.c | 13 ++++--
+ .../platform/chips-media/wave5/wave5-vpuapi.h |  2 +
+ 3 files changed, 43 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+index 9e652abcb..c61c542fa 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpu-dec.c
+@@ -303,8 +303,7 @@ static int start_decode(struct vpu_instance *inst, u32 *fail_res)
+ 			v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+ 		set_instance_state(inst, VPU_INST_STATE_STOP);
+ 
+-		dev_dbg(inst->dev->dev, "%s: pic run failed / finish job", __func__);
+-		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++		dev_dbg(inst->dev->dev, "%s: pic run failed", __func__);
+ 	}
+ 
+ 	return ret;
+@@ -419,6 +418,21 @@ static int handle_dynamic_resolution_change(struct vpu_instance *inst)
+ 	return 0;
+ }
+ 
++/*
++ * Finish the job if device_run() left that to the results. It finishes all other
++ * jobs itself. Finishing one while device_run() still works on it would let
++ * STREAMOFF and close free the buffers that it is reading.
++ */
++static void wave5_vpu_dec_finish_open_job(struct vpu_instance *inst)
++{
++	mutex_lock(&inst->run_lock);
++	if (inst->job_left_open) {
++		inst->job_left_open = false;
++		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, inst->v4l2_fh.m2m_ctx);
++	}
++	mutex_unlock(&inst->run_lock);
++}
++
+ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ {
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+@@ -435,7 +449,7 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 	if (ret) {
+ 		mutex_unlock(&inst->result_lock);
+ 		dev_dbg(inst->dev->dev, "%s: could not get output info.", __func__);
+-		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++		wave5_vpu_dec_finish_open_job(inst);
+ 		return;
+ 	}
+ 
+@@ -450,7 +464,7 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 
+ 	if (!vb2_is_streaming(dst_vq)) {
+ 		dev_dbg(inst->dev->dev, "%s: capture is not streaming..", __func__);
+-		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++		wave5_vpu_dec_finish_open_job(inst);
+ 		return;
+ 	}
+ 
+@@ -539,7 +553,7 @@ static void wave5_vpu_dec_finish_decode(struct vpu_instance *inst)
+ 		wave5_vpu_dec_give_command(inst, DEC_GET_QUEUE_STATUS, &q_status);
+ 		if (q_status.report_queue_count == 0 &&
+ 		    q_status.instance_queue_count == 0)
+-			v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++			wave5_vpu_dec_finish_open_job(inst);
+ 	}
+ 
+ 	if (inst->queuing_fail) {
+@@ -1577,11 +1591,12 @@ static int streamoff_output(struct vb2_queue *q)
+ 	}
+ 
+ 	ret = wave5_vpu_flush_instance(inst);
++	mutex_lock(&inst->result_lock);
++	atomic_set(&inst->cmds_in_flight, 0);
++	mutex_unlock(&inst->result_lock);
+ 	if (ret)
+ 		return ret;
+ 
+-	atomic_set(&inst->cmds_in_flight, 0);
+-
+ 	/* Reset the ring buffer information */
+ 	wave5_clear_src_pos(inst);
+ 	new_rd_ptr = wave5_vpu_dec_get_rd_ptr(inst);
+@@ -1827,6 +1842,7 @@ static void wave5_vpu_dec_device_run(void *priv)
+ 	int ret = 0;
+ 	bool cmd_issued = false;
+ 
++	mutex_lock(&inst->run_lock);
+ 	dev_dbg(inst->dev->dev, "%s: Fill the ring buffer with new bitstream data", __func__);
+ 	pm_runtime_resume_and_get(inst->dev->dev);
+ 	if (!inst->retry) {
+@@ -1888,6 +1904,10 @@ static void wave5_vpu_dec_device_run(void *priv)
+ 		 * active until this decode operation completes.
+ 		 */
+ 		wave5_vpu_dec_give_command(inst, DEC_GET_QUEUE_STATUS, &q_status);
++		/* A command that found a new size gives a second result later */
++		mutex_lock(&inst->result_lock);
++		atomic_set(&inst->cmds_in_flight, q_status.instance_queue_count);
++		mutex_unlock(&inst->result_lock);
+ 
+ 		/*
+ 		 * The sequence must be analyzed first to calculate the proper
+@@ -1950,14 +1970,15 @@ finish_job_and_return:
+ 	 * no IRQ follows, so finish the job here to avoid leaking the slot and
+ 	 * stalling every instance sharing the VPU.
+ 	 */
+-	if (!inst->sent_eos || !cmd_issued)
++	inst->job_left_open = inst->sent_eos && cmd_issued;
++	if (!inst->job_left_open)
+ 		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++	mutex_unlock(&inst->run_lock);
+ }
+ 
+ static void wave5_vpu_dec_job_abort(void *priv)
+ {
+ 	struct vpu_instance *inst = priv;
+-	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+ 	int ret;
+ 
+ 	ret = set_instance_state(inst, VPU_INST_STATE_STOP);
+@@ -1980,7 +2001,7 @@ static void wave5_vpu_dec_job_abort(void *priv)
+ 
+ 	pm_runtime_put_autosuspend(inst->dev->dev);
+ 
+-	v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
++	wave5_vpu_dec_finish_open_job(inst);
+ }
+ 
+ static int wave5_vpu_dec_job_ready(void *priv)
+@@ -2066,6 +2087,7 @@ static int wave5_vpu_open_dec(struct file *filp)
+ 	spin_lock_init(&inst->src_pos_lock);
+ 	mutex_init(&inst->feed_lock);
+ 	mutex_init(&inst->result_lock);
++	mutex_init(&inst->run_lock);
+ 	INIT_LIST_HEAD(&inst->avail_src_bufs);
+ 
+ 	inst->codec_info = kzalloc_obj(*inst->codec_info);
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.c b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.c
+index 4c1842f02..1eb3068dd 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.c
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.c
+@@ -49,11 +49,14 @@ int wave5_vpu_init_with_bitcode(struct device *dev, u8 *bitcode, size_t size)
+ 	return wave5_initialize_vpu(dev, bitcode, size);
+ }
+ 
++/* How long to wait for pictures that are being decoded before a flush or close */
++#define WAVE5_BUSY_TIMEOUT_MS 300
++
+ int wave5_vpu_flush_instance(struct vpu_instance *inst)
+ {
+ 	int ret = 0;
+ 	int mutex_ret = 0;
+-	int retry = 0;
++	unsigned long timeout = jiffies + msecs_to_jiffies(WAVE5_BUSY_TIMEOUT_MS);
+ 
+ 	mutex_ret = mutex_lock_interruptible(&inst->dev->hw_lock);
+ 	if (mutex_ret)
+@@ -71,7 +74,7 @@ int wave5_vpu_flush_instance(struct vpu_instance *inst)
+ 			mutex_unlock(&inst->dev->hw_lock);
+ 			return ret;
+ 		}
+-		if (ret == -EBUSY && retry++ >= MAX_FIRMWARE_CALL_RETRY) {
++		if (ret == -EBUSY && time_after(jiffies, timeout)) {
+ 			dev_warn(inst->dev->dev, "Flush of %s instance with id: %d timed out!\n",
+ 				 inst->type == VPU_INST_TYPE_DEC ? "DECODER" : "ENCODER", inst->id);
+ 			mutex_unlock(&inst->dev->hw_lock);
+@@ -80,6 +83,7 @@ int wave5_vpu_flush_instance(struct vpu_instance *inst)
+ 			struct dec_output_info dec_info;
+ 
+ 			mutex_unlock(&inst->dev->hw_lock);
++			usleep_range(500, 1000);
+ 			wave5_vpu_dec_get_output_info(inst, &dec_info);
+ 			mutex_ret = mutex_lock_interruptible(&inst->dev->hw_lock);
+ 			if (mutex_ret)
+@@ -210,7 +214,7 @@ int wave5_vpu_dec_close(struct vpu_instance *inst, u32 *fail_res)
+ {
+ 	struct dec_info *p_dec_info = &inst->codec_info->dec_info;
+ 	int ret;
+-	int retry = 0;
++	unsigned long timeout = jiffies + msecs_to_jiffies(WAVE5_BUSY_TIMEOUT_MS);
+ 	struct vpu_device *vpu_dev = inst->dev;
+ 	int i;
+ 	struct dec_output_info dec_info;
+@@ -243,12 +247,13 @@ int wave5_vpu_dec_close(struct vpu_instance *inst, u32 *fail_res)
+ 			goto unlock_and_return;
+ 		}
+ 
+-		if (retry++ >= MAX_FIRMWARE_CALL_RETRY) {
++		if (time_after(jiffies, timeout)) {
+ 			ret = -ETIMEDOUT;
+ 			goto unlock_and_return;
+ 		}
+ 
+ 		mutex_unlock(&vpu_dev->hw_lock);
++		usleep_range(500, 1000);
+ 		wave5_vpu_dec_get_output_info(inst, &dec_info);
+ 		ret_mutex = mutex_lock_interruptible(&vpu_dev->hw_lock);
+ 		if (ret_mutex) {
+diff --git a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+index ac5e758ea..14fc95508 100644
+--- a/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
++++ b/drivers/media/platform/chips-media/wave5/wave5-vpuapi.h
+@@ -838,6 +838,8 @@ struct vpu_instance {
+ 	atomic_t cmds_in_flight; /* DEC_PIC commands whose result isn't in yet */
+ 	struct mutex result_lock; /* a result and the source buffers it consumed */
+ 	bool wait_result; /* no more commands until the next result or source buffer */
++	struct mutex run_lock; /* held while device_run() works */
++	bool job_left_open; /* device_run() left the job to be finished by a result */
+ 	struct mutex feed_lock; /* lock for feeding bitstream buffers */
+ 	bool queuing_fail; /* if there is the queuing failure */
+ 	bool empty_queue;
+-- 
+2.43.0
+
