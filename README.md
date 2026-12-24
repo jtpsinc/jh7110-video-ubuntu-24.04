@@ -13,9 +13,10 @@ The decoder then is a normal V4L2 device that GStreamer, ffmpeg and mpv from Ubu
 can use.
 
 > **Experimental.** The driver changes are not in mainline Linux and were tested on one board.
-> **Decoding is fast, showing the pictures is not:** the display driver can't take the decoder's
-> pictures directly, so a video in a desktop window is limited to about 18 pictures per second at
-> 720p and 9 at 1080p, with or without the hardware decoder. See [Showing video](#showing-video).
+> **To watch videos, install [jh7110-smooth-video-ubuntu-24.04](https://github.com/jtpsinc/jh7110-smooth-video-ubuntu-24.04)
+> too.** With this project alone, decoding is fast but showing the pictures is not: a video in a
+> desktop window is limited to about 18 pictures per second at 720p and 9 at 1080p. See
+> [Showing video](#showing-video).
 
 ## Status
 
@@ -80,6 +81,12 @@ gst-launch-1.0 filesrc location=video.mp4 ! qtdemux ! h264parse ! v4l2h264dec ! 
 
 ## Showing video
 
+**For smooth playback, install
+[jh7110-smooth-video-ubuntu-24.04](https://github.com/jtpsinc/jh7110-smooth-video-ubuntu-24.04)**:
+it makes the display controller's own video plane usable, which takes the decoder's pictures as they
+are. 1080p then plays at 30 and 60 pictures per second and 4K at 30. The rest of this section is about
+this project without it.
+
 The JH7110's display driver in this kernel only accepts RGB pictures, and the decoder only makes
 YUV ones (NV12, I420 …). So every picture has to be converted and copied before it is on the screen,
 and that takes much longer than decoding it:
@@ -92,8 +99,8 @@ and that takes much longer than decoding it:
 
 Without the desktop (`mpv --vo=drm`) it isn't faster either.
 
-Good uses for the decoder today are the ones that don't show every picture: converting videos,
-taking pictures out of them, or watching camera streams with software that analyses them.
+By itself, the decoder is good for uses that don't show every picture: converting videos, taking
+pictures out of them, or watching camera streams with software that analyses them.
 
 ## What was changed in the driver
 
@@ -167,6 +174,9 @@ picture. It should end with `TEST PASSED` after about two minutes.
 - **One 2160p video with ffmpeg takes nearly all of the 512 MiB** that this kernel has for the screen
   and videos, so a second one fails with `Cannot allocate memory`. With
   `-num_capture_buffers 10 -num_output_buffers 4` before `-c:v hevc_v4l2m2m` it takes about 300 MiB.
+- **mpv stands still on videos with 16 reference pictures.** It then holds pictures that the decoder is
+  waiting for: ffmpeg's usual 20 buffers aren't enough. `--vd-lavc-o=num_capture_buffers=28` helps, up
+  to 1080p.
 - Killing a player while a video is starting can leave a kernel warning from
   `__alloc_frozen_pages_noprof`, and so can running out of that memory. It is harmless: the next
   video decodes as usual.
