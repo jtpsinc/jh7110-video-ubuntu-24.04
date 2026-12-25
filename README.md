@@ -189,6 +189,8 @@ picture. It should end with `TEST PASSED` after about two minutes.
   SD card often fails in the boot ROM.
 - A separate experiment for this board: [jh7110-fifth-core-ubuntu-24.04](https://github.com/jtpsinc/jh7110-fifth-core-ubuntu-24.04)
   runs a small program on the JH7110's fifth core, a SiFive S7, next to Linux.
+- Another one: [jh7110-sixth-core-ubuntu-24.04](https://github.com/jtpsinc/jh7110-sixth-core-ubuntu-24.04)
+  runs a small program on the sixth core, a 32-bit SiFive E24.
 - The firmware is closed-source and made by Chips&Media. It isn't part of this repository;
   `install.sh` downloads it from
   [StarFive's buildroot repository](https://github.com/starfive-tech/buildroot/tree/8c06ed2f3e5811f27537b9613891f0111364d2d1/package/starfive/wave511).
